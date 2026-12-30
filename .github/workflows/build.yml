@@ -1,0 +1,44 @@
+name: Build OpenMRac ARMv7
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+      - name: Build and package
+        run: |
+          unzip -q openmrac-kit.zip
+          cat > build.sh <<'EOF'
+          set -ex
+          apt-get update
+          apt-get install -y build-essential git file pkg-config libsdl2-dev libgles2-mesa-dev libopenal-dev libjpeg-dev libpng-dev
+          git clone --depth 1 https://github.com/Cebion/OpenMRac.git /tmp/src \
+            || git clone --depth 1 https://github.com/Franticware/OpenMRac.git /tmp/src
+          cd /tmp/src/src
+          git log -1 --format=%H > /work/package/SOURCE_COMMIT
+          if [ -f Makefile.linux-es2 ]; then make -f Makefile.linux-es2 -j2; else make -j2; fi
+          BIN=$(find . -maxdepth 2 -type f -executable -exec sh -c 'file "$1" | grep -q "ELF 32-bit.*ARM" && echo "$1"' _ {} \; | head -n1)
+          test -n "$BIN"
+          cp "$BIN" /work/package/openmrac
+          strip /work/package/openmrac
+          mkdir -p /work/package/lib/licenses
+          for p in libopenal1:libopenal.so.1 libsndio7.0:libsndio.so.7.0 libbsd0:libbsd.so.0 libmd0:libmd.so.0 libjpeg62-turbo:libjpeg.so.62 libpng16-16:libpng16.so.16; do
+            cp -L /usr/lib/arm-linux-gnueabihf/${p#*:} /work/package/lib/
+            cp /usr/share/doc/${p%:*}/copyright /work/package/lib/licenses/${p%:*}.txt
+          done
+          echo "--- source checks"
+          grep -rn "skip-settings" . || echo "WARNING: --skip-settings not found"
+          grep -rnE "SDL_(Joystick|GameController)" . | head || echo "WARNING: no gamepad code found"
+          readelf -d /work/package/openmrac | grep NEEDED
+          EOF
+          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" debian:bullseye bash /work/build.sh
+          chmod +x package/openmrac package/run.sh
+          cd package && zip -r ../OpenMRac-glOS-ARMv7-v1_0_0.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenMRac-glOS-ARMv7
+          path: OpenMRac-glOS-ARMv7-v1_0_0.zip
