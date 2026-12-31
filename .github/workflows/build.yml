@@ -1,44 +1,331 @@
-name: Build OpenMRac ARMv7
-on:
-  workflow_dispatch:
+name: OpenMRac GA36-MB (armhf)
+on: { workflow_dispatch: {} }
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm
-      - name: Build and package
+      - name: Write port files
         run: |
-          unzip -q openmrac-kit.zip
-          cat > build.sh <<'EOF'
-          set -ex
-          apt-get update
-          apt-get install -y build-essential git file pkg-config libsdl2-dev libgles2-mesa-dev libopenal-dev libjpeg-dev libpng-dev
-          git clone --depth 1 https://github.com/Cebion/OpenMRac.git /tmp/src \
-            || git clone --depth 1 https://github.com/Franticware/OpenMRac.git /tmp/src
-          cd /tmp/src/src
-          git log -1 --format=%H > /work/package/SOURCE_COMMIT
-          if [ -f Makefile.linux-es2 ]; then make -f Makefile.linux-es2 -j2; else make -j2; fi
-          BIN=$(find . -maxdepth 2 -type f -executable -exec sh -c 'file "$1" | grep -q "ELF 32-bit.*ARM" && echo "$1"' _ {} \; | head -n1)
-          test -n "$BIN"
-          cp "$BIN" /work/package/openmrac
-          strip /work/package/openmrac
-          mkdir -p /work/package/lib/licenses
-          for p in libopenal1:libopenal.so.1 libsndio7.0:libsndio.so.7.0 libbsd0:libbsd.so.0 libmd0:libmd.so.0 libjpeg62-turbo:libjpeg.so.62 libpng16-16:libpng16.so.16; do
-            cp -L /usr/lib/arm-linux-gnueabihf/${p#*:} /work/package/lib/
-            cp /usr/share/doc/${p%:*}/copyright /work/package/lib/licenses/${p%:*}.txt
-          done
-          echo "--- source checks"
-          grep -rn "skip-settings" . || echo "WARNING: --skip-settings not found"
-          grep -rnE "SDL_(Joystick|GameController)" . | head || echo "WARNING: no gamepad code found"
-          readelf -d /work/package/openmrac | grep NEEDED
+          mkdir -p w/port
+          cat > w/pad2key.c <<'EOF'
+          /* GA36-MB gamepad to keyboard layer (goodluckOS has no gptokeyb).
+             Linked with --wrap=SDL_PollEvent and --wrap=SDL_WaitEvent. */
+          #include <SDL2/SDL.h>
+          #include <stdio.h>
+          #include <string.h>
+          int __real_SDL_PollEvent(SDL_Event *e);
+          int __real_SDL_WaitEvent(SDL_Event *e);
+          enum { UP, DOWN, LEFT, RIGHT, ACCEL, BRAKE, START, SELECT, N };
+          static const char *names[N] = {"up","down","left","right","accel","brake","start","select"};
+          /* Raw button numbers, used only without an SDL GameController mapping. */
+          static int raw[N] = {13, 14, 15, 16, 1, 0, 9, 8};
+          static const SDL_Keycode keys[N] = {SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT,
+              SDLK_UP, SDLK_DOWN, SDLK_RETURN, SDLK_ESCAPE};
+          static int ready, use_gc;
+
+          static void init(void) {
+              char line[64], name[16]; int v, i; FILE *f;
+              ready = 1;
+              if ((f = fopen("pad.conf", "r"))) {
+                  while (fgets(line, sizeof line, f))
+                      if (sscanf(line, "%15[a-z]=%d", name, &v) == 2)
+                          for (i = 0; i < N; i++) if (!strcmp(name, names[i])) raw[i] = v;
+                  fclose(f);
+              }
+              SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+              for (i = 0; i < SDL_NumJoysticks(); i++) {
+                  fprintf(stderr, "PAD2KEY joystick %d: %s (mapped=%d)\n", i,
+                          SDL_JoystickNameForIndex(i), SDL_IsGameController(i));
+                  if (SDL_IsGameController(i) && SDL_GameControllerOpen(i)) use_gc = 1;
+                  else SDL_JoystickOpen(i);
+              }
+          }
+
+          static void key(SDL_Event *out, int k, int down) {
+              memset(out, 0, sizeof *out);
+              out->type = down ? SDL_KEYDOWN : SDL_KEYUP;
+              out->key.state = down ? SDL_PRESSED : SDL_RELEASED;
+              out->key.keysym.sym = keys[k];
+              out->key.keysym.scancode = SDL_GetScancodeFromKey(keys[k]);
+          }
+
+          static void push(int k, int down) {
+              SDL_Event e; key(&e, k, down); SDL_PushEvent(&e);
+          }
+
+          static void axis(int vertical, int value) {
+              static int held[2];
+              int dir = value < -16000 ? -1 : value > 16000 ? 1 : 0;
+              int neg = vertical ? UP : LEFT, pos = vertical ? DOWN : RIGHT;
+              if (dir == held[vertical]) return;
+              if (held[vertical]) push(held[vertical] < 0 ? neg : pos, 0);
+              if (dir) push(dir < 0 ? neg : pos, 1);
+              held[vertical] = dir;
+          }
+
+          /* Returns 1 if the event must reach the game, 0 if consumed. */
+          static int translate(SDL_Event *e) {
+              int i, down;
+              switch (e->type) {
+              case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP: {
+                  int b = e->cbutton.button, k = -1;
+                  down = e->type == SDL_CONTROLLERBUTTONDOWN;
+                  if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) k = UP;
+                  if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) k = DOWN;
+                  if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) k = LEFT;
+                  if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) k = RIGHT;
+                  if (b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) k = ACCEL;
+                  if (b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) k = BRAKE;
+                  if (b == SDL_CONTROLLER_BUTTON_START) k = START;
+                  if (b == SDL_CONTROLLER_BUTTON_BACK) k = SELECT;
+                  if (k < 0) return 0;
+                  key(e, k, down); return 1;
+              }
+              case SDL_CONTROLLERAXISMOTION:
+                  if (e->caxis.axis < 2) axis(e->caxis.axis == 1, e->caxis.value);
+                  return 0;
+              case SDL_JOYBUTTONDOWN: case SDL_JOYBUTTONUP:
+                  if (use_gc) return 0;
+                  down = e->type == SDL_JOYBUTTONDOWN;
+                  if (down) fprintf(stderr, "PAD2KEY button %d\n", e->jbutton.button);
+                  for (i = 0; i < N; i++)
+                      if (raw[i] == e->jbutton.button) { key(e, i, down); return 1; }
+                  return 0;
+              case SDL_JOYAXISMOTION:
+                  if (!use_gc && e->jaxis.axis < 2) axis(e->jaxis.axis == 1, e->jaxis.value);
+                  return 0;
+              case SDL_JOYHATMOTION: {
+                  static int old;
+                  int now = e->jhat.value, bit[4] = {SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT};
+                  if (use_gc) return 0;
+                  for (i = 0; i < 4; i++)
+                      if ((old ^ now) & bit[i]) push(i, (now & bit[i]) != 0);
+                  old = now; return 0;
+              }
+              }
+              return 1;
+          }
+
+          int __wrap_SDL_PollEvent(SDL_Event *e) {
+              if (!ready) init();
+              if (!e) return __real_SDL_PollEvent(e);
+              while (__real_SDL_PollEvent(e)) if (translate(e)) return 1;
+              return 0;
+          }
+          int __wrap_SDL_WaitEvent(SDL_Event *e) {
+              if (!ready) init();
+              if (!e) return __real_SDL_WaitEvent(e);
+              while (__real_SDL_WaitEvent(e)) if (translate(e)) return 1;
+              return 0;
+          }
           EOF
-          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" debian:bullseye bash /work/build.sh
-          chmod +x package/openmrac package/run.sh
-          cd package && zip -r ../OpenMRac-glOS-ARMv7-v1_0_0.zip .
+
+          cat > w/port/run.sh <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$(readlink -f "$0")")" || exit 1
+          LOGS="${HOME:-/home/player}/logs"; mkdir -p "$LOGS" data/Franticware/openmrac
+          exec >"$LOGS/openmrac.log" 2>&1
+          CFG=data/Franticware/openmrac/settings-sdl2.dat
+          [ -f "$CFG" ] || cp settings.default "$CFG"
+          export XDG_DATA_HOME="$PWD/data" XDG_CONFIG_HOME="$PWD/data"
+          export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export ALSOFT_DRIVERS=alsa
+          exec ./openmrac openmrac.dat @SKIP@
+          EOF
+
+          cat > w/port/settings.default <<'EOF'
+          renderer 2
+          fullscreen 1
+          screen_x 640
+          screen_y 480
+          vsync 1
+          antialiasing 0
+          texture_filter 0
+          view_distance 5
+          show_fps 0
+          freq 0
+          low_latency 0
+          sound_volume 100
+          last_laps 1
+          last_daytime 0
+          last_track 0
+          last_direction 0
+          last_players 1
+          last_carsel1 0
+          last_cartex1 0
+          last_carsel2 0
+          last_cartex2 1
+          last_carsel3 0
+          last_cartex3 2
+          last_carsel4 0
+          last_cartex4 3
+          openal_device default
+          player1_accel k 1073741906
+          player1_brake k 1073741905
+          player1_left  k 1073741904
+          player1_right k 1073741903
+          player2_accel k 120
+          player2_brake k 98
+          player2_left  k 121
+          player2_right k 97
+          player3_accel n
+          player3_brake n
+          player3_left  n
+          player3_right n
+          player4_accel n
+          player4_brake n
+          player4_left  n
+          player4_right n
+          EOF
+
+          printf '# Raw button numbers (see ~/logs/openmrac.log)\nup=13\ndown=14\nleft=15\nright=16\naccel=1\nbrake=0\nstart=9\nselect=8\n' > w/port/pad.conf
+
+          cat > w/port/app.puppy <<'EOF'
+          [ENTRY]
+          CATEGORY=Games
+          NAME=OpenMRac
+          DESCRIPTION=Split-screen arcade racing
+          COMMAND=./run.sh
+          ICON=icon.png
+          VERSION=1.1.0
+          EOF
+
+          cat > w/port/openmrac-manual.puppy <<'EOF'
+          [ENTRY]
+          CATEGORY=Games
+          NAME=OpenMRac
+          COMMAND=/home/player/apps/openmrac/run.sh
+          ICON=/home/player/apps/openmrac/icon.png
+          EOF
+
+          cat > w/icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="192" height="128" viewBox="0 0 192 128">
+          <defs><linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b1446"/><stop offset="1" stop-color="#ff7a3d"/></linearGradient></defs>
+          <rect width="192" height="128" fill="url(#s)"/><circle cx="96" cy="58" r="20" fill="#ffd166"/>
+          <path d="M0 58h192v70H0z" fill="#1f5d46"/><path d="M84 58h24l70 70H14z" fill="#343746"/>
+          <path d="M84 58L14 128M108 58l70 70" stroke="#f4f4f4" stroke-width="4" stroke-dasharray="9 6"/>
+          <path d="M96 62v66" stroke="#ffd166" stroke-width="3" stroke-dasharray="8 7"/>
+          <g id="c"><path d="M42 98l7-13h24l7 13v14H42z" fill="#e63946"/><path d="M52 88h18l4 9H48z" fill="#bde0fe"/><path d="M42 112h9v6h-9zM71 112h9v6h-9z" fill="#111"/><path d="M45 102h7v4h-7zM70 102h7v4h-7z" fill="#ffd166"/></g>
+          <g transform="translate(70,0)"><path d="M42 98l7-13h24l7 13v14H42z" fill="#2a9df4"/><path d="M52 88h18l4 9H48z" fill="#e8f4ff"/><path d="M42 112h9v6h-9zM71 112h9v6h-9z" fill="#111"/><path d="M45 102h7v4h-7zM70 102h7v4h-7z" fill="#ffd166"/></g>
+          <text x="96" y="30" text-anchor="middle" font-family="DejaVu Sans" font-weight="bold" font-style="italic" font-size="25" fill="#fff" stroke="#111" stroke-width="4" paint-order="stroke">OpenMRac</text>
+          </svg>
+          EOF
+
+          cat > w/port/README.md <<'EOF'
+          # OpenMRac for GA36-MB (goodluckOS, ARMv7 hard-float)
+
+          Status: built by GitHub Actions. NOT tested on the console.
+
+          ## Install with App Installer
+          Copy the ZIP to HOME/apps and install it in App Installer.
+
+          ## Install without App Installer
+          1. Unzip into HOME/apps, giving HOME/apps/openmrac/.
+          2. Copy openmrac-manual.puppy to HOME/.local/share/applications/openmrac.puppy.
+
+          ## Controls
+          D-pad or left stick: steer and menus. A or R1: accelerate. B or L1: brake.
+          Start: confirm. Select: back. If buttons are wrong, read the
+          "PAD2KEY button" lines in HOME/logs/openmrac.log and edit pad.conf.
+
+          ## Known limitations
+          Button numbers are unverified. Gamepad drives player 1 only.
+          Performance on Mali-400 is not measured.
+
+          ## Credits
+          OpenMRac by Vojtech Salajka (Franticware), BSD-2-Clause:
+          https://github.com/Franticware/OpenMRac
+          Data: https://github.com/Franticware/OpenMRac-data (CC0-1.0).
+          PortMaster package: Cebion. Library licenses: lib/licenses/.
+          EOF
+
+          cat > w/port/README.pt-BR.md <<'EOF'
+          # OpenMRac para GA36-MB (goodluckOS)
+
+          Estado: compilado pelo GitHub Actions. NÃO testado no console.
+
+          Com App Installer: copie o ZIP para HOME/apps e instale.
+          Sem App Installer: extraia em HOME/apps/openmrac/ e copie
+          openmrac-manual.puppy para HOME/.local/share/applications/openmrac.puppy.
+
+          Controles: direcional vira; A/R1 acelera; B/L1 freia; Start confirma;
+          Select volta. Se os botões saírem trocados, veja HOME/logs/openmrac.log
+          e ajuste pad.conf.
+          EOF
+
+          cat > w/build.sh <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends g++ make git ca-certificates sox zip file binutils \
+            libsdl2-dev libsdl2-image-dev libopenal-dev libjpeg-dev libpng-dev libgles2-mesa-dev libglm-dev \
+            librsvg2-bin fonts-dejavu-core
+          cd /tmp
+          git clone --depth 1 https://github.com/Franticware/OpenMRac.git
+          git clone --depth 1 https://github.com/Franticware/OpenMRac-data.git
+          FLAGS="-O2 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard"
+          gcc $FLAGS -c /w/pad2key.c -o /tmp/pad2key.o
+          # Compiler shims: add the CPU flags, and the gamepad layer when linking.
+          mkdir shim
+          for c in gcc g++; do
+          cat > shim/$c <<SHIM
+          #!/bin/sh
+          for a in "\$@"; do case "\$a" in -c|-E|-S) exec /usr/bin/$c $FLAGS "\$@";; esac; done
+          exec /usr/bin/$c $FLAGS "\$@" /tmp/pad2key.o -Wl,--wrap=SDL_PollEvent,--wrap=SDL_WaitEvent -lSDL2
+          SHIM
+          chmod +x shim/$c
+          done
+          export PATH=/tmp/shim:$PATH
+          make -C OpenMRac/src -f Makefile.linux-es2 -j2
+          make -C OpenMRac-data
+          BIN=$(find OpenMRac -type f -executable -iname 'openmrac*' -exec sh -c 'file "$1" | grep -q "ELF 32-bit.*ARM" && echo "$1"' _ {} \; | head -n1)
+          DAT=$(find OpenMRac-data OpenMRac -name openmrac.dat | head -n1)
+          test -n "$BIN" && test -n "$DAT"
+          P=/tmp/pkg/openmrac; mkdir -p $P/lib/licenses
+          cp -r /w/port/. $P/
+          cp "$BIN" $P/openmrac; strip $P/openmrac; cp "$DAT" $P/openmrac.dat
+          grep -qa PAD2KEY $P/openmrac
+          if grep -qa -- '--skip-settings' $P/openmrac; then S=--skip-settings; else S=; fi
+          sed -i "s/@SKIP@/$S/" $P/run.sh
+          rsvg-convert /w/icon.svg -o $P/icon.png
+          cp OpenMRac/LICENSE* $P/ || true
+          # Bundle libraries goodluckOS may lack; system libraries are skipped.
+          SYS='^(ld-linux|libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|libSDL2-2\.0|libGLESv2|libEGL|libGL|libasound|libz)\.so'
+          walk() {
+            for n in $(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+              echo "$n" | grep -Eq "$SYS" && continue
+              [ -e "$P/lib/$n" ] && continue
+              src=$(ldconfig -p | awk -v n="$n" '$1==n && /hard-float/ {print $NF; exit}')
+              test -n "$src"
+              cp -L "$src" "$P/lib/$n"
+              pkg=$(dpkg -S "*/$(basename "$(readlink -f "$src")")" | head -n1 | cut -d: -f1)
+              cp -L /usr/share/doc/$pkg/copyright "$P/lib/licenses/$pkg.txt"
+              walk "$P/lib/$n"
+            done
+          }
+          walk $P/openmrac
+          chmod +x $P/run.sh $P/openmrac
+          {
+            echo "upstream: $(git -C OpenMRac rev-parse HEAD)"
+            echo "data: $(git -C OpenMRac-data rev-parse HEAD)"
+            file $P/openmrac
+            readelf -A $P/openmrac | grep -E 'CPU_arch|FP_arch|VFP_args'
+            echo "newest glibc symbol: $(readelf -V $P/openmrac | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            readelf -d $P/openmrac | grep NEEDED
+            ls $P/lib
+            echo "console test: NOT RUN"
+          } > /w/out/build-report.txt
+          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_0.zip openmrac)
+          git -C OpenMRac archive --format=tar.gz -o /w/out/source-upstream.tar.gz HEAD
+          cp /w/pad2key.c /w/build.sh /w/out/
+          EOF
+      - name: Build for ARMv7
+        run: |
+          mkdir -p w/out
+          docker run --rm --platform linux/arm/v7 -v "$PWD/w:/w" debian:bookworm bash /w/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenMRac-glOS-ARMv7
-          path: OpenMRac-glOS-ARMv7-v1_0_0.zip
+          name: openmrac-ga36
+          path: w/out/
