@@ -270,7 +270,7 @@ jobs:
           gcc $FLAGS -c /w/pad2key.c -o /tmp/pad2key.o
           # Compiler shims: add the CPU flags, and the gamepad layer when linking.
           mkdir shim
-          for c in gcc g++; do
+          for c in cc c++ gcc g++; do
           cat > shim/$c <<SHIM
           #!/bin/sh
           for a in "\$@"; do case "\$a" in -c|-E|-S) exec /usr/bin/$c $FLAGS "\$@";; esac; done
