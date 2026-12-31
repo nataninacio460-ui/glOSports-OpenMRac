@@ -11,6 +11,12 @@ jobs:
           cat > w/pad2key.c <<'EOF'
           /* GA36-MB gamepad to keyboard layer (goodluckOS has no gptokeyb).
              Linked with --wrap=SDL_PollEvent and --wrap=SDL_WaitEvent. */
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <execinfo.h>
+          #include <signal.h>
+          #include <ucontext.h>
+          #include <unistd.h>
           #include <SDL2/SDL.h>
           #include <stdio.h>
           #include <string.h>
@@ -107,6 +113,39 @@ jobs:
               return 1;
           }
 
+          /* Crash reporter: prints where a segmentation fault happened. */
+          static void crash(int sig, siginfo_t *si, void *ctx) {
+              void *frames[32];
+              dprintf(2, "CRASH signal %d address %p\n", sig, si->si_addr);
+          #ifdef __arm__
+              ucontext_t *u = ctx;
+              void *at[2] = {(void *)u->uc_mcontext.arm_pc, (void *)u->uc_mcontext.arm_lr};
+              for (int i = 0; i < 2; i++) {
+                  Dl_info d = {0};
+                  dladdr(at[i], &d);
+                  dprintf(2, "CRASH %s %p in %s (+0x%lx) %s\n", i ? "lr" : "pc", at[i],
+                          d.dli_fname ? d.dli_fname : "?",
+                          (unsigned long)((char *)at[i] - (char *)d.dli_fbase),
+                          d.dli_sname ? d.dli_sname : "?");
+              }
+          #else
+              (void)ctx;
+          #endif
+              backtrace_symbols_fd(frames, backtrace(frames, 32), 2);
+              signal(sig, SIG_DFL);
+              raise(sig);
+          }
+
+          __attribute__((constructor)) static void install_crash_reporter(void) {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof sa);
+              sa.sa_sigaction = crash;
+              sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGSEGV, &sa, 0);
+              sigaction(SIGBUS, &sa, 0);
+              sigaction(SIGABRT, &sa, 0);
+          }
+
           int __wrap_SDL_PollEvent(SDL_Event *e) {
               if (!ready) init();
               if (!e) return __real_SDL_PollEvent(e);
@@ -131,7 +170,8 @@ jobs:
           export XDG_DATA_HOME="$PWD/data" XDG_CONFIG_HOME="$PWD/data"
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export ALSOFT_DRIVERS=alsa
-          exec ./openmrac openmrac.dat @SKIP@
+          ./openmrac --game-data="$PWD/openmrac.dat" @SKIP@
+          echo "== game exit status: $?"
           EOF
 
           cat > w/port/settings.default <<'EOF'
@@ -188,7 +228,7 @@ jobs:
           DESCRIPTION=Split-screen arcade racing
           COMMAND=./run.sh
           ICON=icon.png
-          VERSION=1.1.0
+          VERSION=1.1.2
           EOF
 
           cat > w/port/openmrac-manual.puppy <<'EOF'
@@ -266,15 +306,16 @@ jobs:
           cd /tmp
           git clone --depth 1 https://github.com/Franticware/OpenMRac.git
           git clone --depth 1 https://github.com/Franticware/OpenMRac-data.git
-          FLAGS="-O2 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard"
+          FLAGS="-O2 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -g -funwind-tables"
           gcc $FLAGS -c /w/pad2key.c -o /tmp/pad2key.o
           # Compiler shims: add the CPU flags, and the gamepad layer when linking.
           mkdir shim
           for c in cc c++ gcc g++; do
           cat > shim/$c <<SHIM
           #!/bin/sh
+          for a; do shift; [ "\$a" = -s ] || set -- "\$@" "\$a"; done
           for a in "\$@"; do case "\$a" in -c|-E|-S) exec /usr/bin/$c $FLAGS "\$@";; esac; done
-          exec /usr/bin/$c $FLAGS "\$@" /tmp/pad2key.o -Wl,--wrap=SDL_PollEvent,--wrap=SDL_WaitEvent -lSDL2
+          exec /usr/bin/$c $FLAGS "\$@" /tmp/pad2key.o -Wl,--wrap=SDL_PollEvent,--wrap=SDL_WaitEvent -rdynamic -lSDL2 -ldl
           SHIM
           chmod +x shim/$c
           done
@@ -296,14 +337,14 @@ jobs:
           echo "STEP: packaging"
           P=/tmp/pkg/openmrac; mkdir -p $P/lib/licenses
           cp -r /w/port/. $P/
-          cp "$BIN" $P/openmrac; strip $P/openmrac; cp "$DAT" $P/openmrac.dat
+          cp "$BIN" $P/openmrac; cp "$DAT" $P/openmrac.dat
           grep -qa PAD2KEY $P/openmrac || { echo "ERROR: gamepad layer was not linked"; exit 1; }
           if grep -qa -- '--skip-settings' $P/openmrac; then S=--skip-settings; else S=; fi
           sed -i "s/@SKIP@/$S/" $P/run.sh
           rsvg-convert /w/icon.svg -o $P/icon.png
           cp OpenMRac/LICENSE* $P/ || true
           # Bundle libraries goodluckOS may lack; system libraries are skipped.
-          SYS='^(ld-linux|libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|libSDL2-2\.0|libGLESv2|libEGL|libGL|libasound|libz)\.so'
+          SYS='^(ld-linux[^.]*|libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|libSDL2-2\.0|libGLESv2|libEGL|libGL|libasound|libz)\.so'
           walk() {
             for n in $(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
               echo "$n" | grep -Eq "$SYS" && continue
@@ -338,7 +379,7 @@ jobs:
             ls $P/lib
             echo "console test: NOT RUN"
           } > /w/out/build-report.txt
-          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_0.zip openmrac)
+          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_2.zip openmrac)
           git -C OpenMRac archive --format=tar.gz -o /w/out/source-upstream.tar.gz HEAD
           cp /w/pad2key.c /w/build.sh /w/out/
           EOF
