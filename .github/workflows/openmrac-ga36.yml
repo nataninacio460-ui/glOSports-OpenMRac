@@ -14,6 +14,7 @@ jobs:
           #define _GNU_SOURCE
           #include <dlfcn.h>
           #include <execinfo.h>
+          #include <stdint.h>
           #include <signal.h>
           #include <ucontext.h>
           #include <unistd.h>
@@ -114,6 +115,20 @@ jobs:
           }
 
           /* Crash reporter: prints where a segmentation fault happened. */
+          /* The GPU driver has no unwind tables, so search the stack for game addresses. */
+          static void scan_stack(const uintptr_t *sp) {
+              int found = 0;
+              for (int i = 0; i < 4096 && found < 60; i++) {
+                  Dl_info d = {0};
+                  if (!dladdr((void *)sp[i], &d) || !d.dli_fname) continue;
+                  size_t n = strlen(d.dli_fname);
+                  if (n < 9 || strcmp(d.dli_fname + n - 9, "/openmrac")) continue;
+                  dprintf(2, "STACK %d +0x%lx %s\n", i,
+                          (unsigned long)(sp[i] - (uintptr_t)d.dli_fbase),
+                          d.dli_sname ? d.dli_sname : "?");
+                  found++;
+              }
+          }
           static void crash(int sig, siginfo_t *si, void *ctx) {
               void *frames[32];
               dprintf(2, "CRASH signal %d address %p\n", sig, si->si_addr);
@@ -132,6 +147,10 @@ jobs:
               (void)ctx;
           #endif
               backtrace_symbols_fd(frames, backtrace(frames, 32), 2);
+          #ifdef __arm__
+              dprintf(2, "CRASH thread %d of process %d\n", (int)gettid(), (int)getpid());
+              scan_stack((const uintptr_t *)u->uc_mcontext.arm_sp);
+          #endif
               signal(sig, SIG_DFL);
               raise(sig);
           }
@@ -170,6 +189,7 @@ jobs:
           export XDG_DATA_HOME="$PWD/data" XDG_CONFIG_HOME="$PWD/data"
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export ALSOFT_DRIVERS=alsa
+          export SDL_MUTE_CONSOLE_KEYBOARD=0 SDL_INPUT_LINUX_KEEP_KBD=1
           ./openmrac --game-data="$PWD/openmrac.dat" @SKIP@
           echo "== game exit status: $?"
           EOF
@@ -228,7 +248,7 @@ jobs:
           DESCRIPTION=Split-screen arcade racing
           COMMAND=./run.sh
           ICON=icon.png
-          VERSION=1.1.2
+          VERSION=1.1.3
           EOF
 
           cat > w/port/openmrac-manual.puppy <<'EOF'
@@ -379,7 +399,7 @@ jobs:
             ls $P/lib
             echo "console test: NOT RUN"
           } > /w/out/build-report.txt
-          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_2.zip openmrac)
+          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_3.zip openmrac)
           git -C OpenMRac archive --format=tar.gz -o /w/out/source-upstream.tar.gz HEAD
           cp /w/pad2key.c /w/build.sh /w/out/
           EOF
