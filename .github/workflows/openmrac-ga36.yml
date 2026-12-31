@@ -190,8 +190,13 @@ jobs:
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export ALSOFT_DRIVERS=alsa
           export SDL_MUTE_CONSOLE_KEYBOARD=0 SDL_INPUT_LINUX_KEEP_KBD=1
-          ./openmrac --game-data="$PWD/openmrac.dat" @SKIP@
-          echo "== game exit status: $?"
+          for L in 1 2; do
+            echo "== shader level $L"
+            OPENMRAC_SHADER_LEVEL=$L ./openmrac --game-data="$PWD/openmrac.dat" @SKIP@
+            CODE=$?
+            echo "== game exit status: $CODE"
+            [ "$CODE" = 139 ] || break
+          done
           EOF
 
           cat > w/port/settings.default <<'EOF'
@@ -248,7 +253,7 @@ jobs:
           DESCRIPTION=Split-screen arcade racing
           COMMAND=./run.sh
           ICON=icon.png
-          VERSION=1.1.4
+          VERSION=1.1.5
           EOF
 
           cat > w/port/openmrac-manual.puppy <<'EOF'
@@ -340,10 +345,19 @@ jobs:
           chmod +x shim/$c
           done
           export PATH=/tmp/shim:$PATH
-          # Mali-400 workaround: the Lima driver crashed on the indexed draw used for text.
-          # Each glyph is 4 vertices, so draw it as a fan without the index buffer.
-          sed -i 's|glDrawElements(GL_TRIANGLES, p_lines\[i\]\.isize, GL_UNSIGNED_SHORT, 0);|for (unsigned int q = 0; q < p_lines[i].size; q += 4) glDrawArrays(GL_TRIANGLE_FAN, q, 4);|' OpenMRac/src/gltext.cpp
-          grep -q 'GL_TRIANGLE_FAN, q, 4' OpenMRac/src/gltext.cpp || { echo "ERROR: text patch not applied"; exit 1; }
+          # Mali-400 workaround under test: simpler fragment shaders.
+          # Level 1 removes the halftone test, level 2 also removes the remaining discards.
+          cat > /tmp/shader_level.inc <<'INC'
+              const char* lv = getenv("OPENMRAC_SHADER_LEVEL");
+              int level = lv ? atoi(lv) : 1;
+              fs = std::regex_replace(fs, std::regex("#insertHalftoneTest"), level >= 1 ? "" : "if (uHalftone != 0 && mod(floor(gl_FragCoord.x)+floor(gl_FragCoord.y), 2.0) < 0.5) discard;");
+              if (level >= 2) fs = std::regex_replace(fs, std::regex("discard;"), "gl_FragColor.a = 0.0;");
+              fprintf(stderr, "SHADER level %d\n", level);
+          INC
+          F=OpenMRac/src/shadermng.cpp
+          sed -i -e '/std::regex("#insertHalftoneTest")/{' -e 'r /tmp/shader_level.inc' -e 'd' -e '}' $F
+          sed -i '0,/#include/s//#include <cstdlib>\n#include <cstdio>\n#include/' $F
+          grep -q OPENMRAC_SHADER_LEVEL $F || { echo "ERROR: shader patch not applied"; exit 1; }
           make -C OpenMRac/src -f Makefile.linux-es2 -j2
           echo "STEP: building game data"
           make -C OpenMRac-data > /tmp/data.log 2>&1 || { tail -n 40 /tmp/data.log; exit 1; }
@@ -403,7 +417,7 @@ jobs:
             ls $P/lib
             echo "console test: NOT RUN"
           } > /w/out/build-report.txt
-          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_4.zip openmrac)
+          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_5.zip openmrac)
           git -C OpenMRac archive --format=tar.gz -o /w/out/source-upstream.tar.gz HEAD
           git -C OpenMRac diff > /w/out/port-changes.patch
           cp /w/pad2key.c /w/build.sh /w/out/
