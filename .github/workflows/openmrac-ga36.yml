@@ -248,7 +248,7 @@ jobs:
           DESCRIPTION=Split-screen arcade racing
           COMMAND=./run.sh
           ICON=icon.png
-          VERSION=1.1.3
+          VERSION=1.1.4
           EOF
 
           cat > w/port/openmrac-manual.puppy <<'EOF'
@@ -340,6 +340,10 @@ jobs:
           chmod +x shim/$c
           done
           export PATH=/tmp/shim:$PATH
+          # Mali-400 workaround: the Lima driver crashed on the indexed draw used for text.
+          # Each glyph is 4 vertices, so draw it as a fan without the index buffer.
+          sed -i 's|glDrawElements(GL_TRIANGLES, p_lines\[i\]\.isize, GL_UNSIGNED_SHORT, 0);|for (unsigned int q = 0; q < p_lines[i].size; q += 4) glDrawArrays(GL_TRIANGLE_FAN, q, 4);|' OpenMRac/src/gltext.cpp
+          grep -q 'GL_TRIANGLE_FAN, q, 4' OpenMRac/src/gltext.cpp || { echo "ERROR: text patch not applied"; exit 1; }
           make -C OpenMRac/src -f Makefile.linux-es2 -j2
           echo "STEP: building game data"
           make -C OpenMRac-data > /tmp/data.log 2>&1 || { tail -n 40 /tmp/data.log; exit 1; }
@@ -399,8 +403,9 @@ jobs:
             ls $P/lib
             echo "console test: NOT RUN"
           } > /w/out/build-report.txt
-          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_3.zip openmrac)
+          (cd /tmp/pkg && zip -qr /w/out/OpenMRac-glOS-ARMv7-v1_1_4.zip openmrac)
           git -C OpenMRac archive --format=tar.gz -o /w/out/source-upstream.tar.gz HEAD
+          git -C OpenMRac diff > /w/out/port-changes.patch
           cp /w/pad2key.c /w/build.sh /w/out/
           EOF
       - name: Build for ARMv7
