@@ -308,11 +308,21 @@ jobs:
             for n in $(readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
               echo "$n" | grep -Eq "$SYS" && continue
               [ -e "$P/lib/$n" ] && continue
-              src=$(ldconfig -p | awk -v n="$n" '$1==n && /hard-float/ {print $NF; exit}')
-              test -n "$src"
+              src=
+              for d in /usr/lib/arm-linux-gnueabihf /lib/arm-linux-gnueabihf; do
+                if [ -e "$d/$n" ]; then src=$d/$n; break; fi
+              done
+              if [ -z "$src" ]; then src=$(find /usr/lib /lib -name "$n" -print -quit); fi
+              if [ -z "$src" ]; then echo "ERROR: library not found: $n (needed by $1)"; exit 1; fi
+              echo "bundling $n from $src"
               cp -L "$src" "$P/lib/$n"
-              pkg=$(dpkg -S "*/$(basename "$(readlink -f "$src")")" | head -n1 | cut -d: -f1)
-              cp -L /usr/share/doc/$pkg/copyright "$P/lib/licenses/$pkg.txt"
+              real=$(basename "$(readlink -f "$src")")
+              pkg=$(dpkg -S "*/$real" 2>/dev/null | head -n1 | cut -d: -f1) || pkg=
+              if [ -n "$pkg" ] && [ -e "/usr/share/doc/$pkg/copyright" ]; then
+                cp -L "/usr/share/doc/$pkg/copyright" "$P/lib/licenses/$pkg.txt"
+              else
+                echo "WARNING: no license file found for $n"
+              fi
               walk "$P/lib/$n"
             done
           }
